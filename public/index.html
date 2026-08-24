@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <!-- This makes the page resize nicely on phones and small windows. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local AI Chatbot</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- ===================================================================
+       SIDEBAR  (left side: your chat list, new chat, personas)
+  ==================================================================== -->
+  <aside id="sidebar">
+    <div class="sidebar-header">
+      <button id="newChatBtn" class="big-btn">+ New Chat</button>
+    </div>
+
+    <!-- List of saved conversations (filled in by app.js) -->
+    <div id="conversationList" class="conversation-list"></div>
+
+    <hr />
+
+    <!-- Persona (custom AI personality) picker -->
+    <div class="sidebar-section">
+      <label class="section-label">Persona</label>
+      <select id="personaSelect"></select>
+      <button id="editPersonaBtn" class="small-btn">Edit / Save Persona</button>
+    </div>
+
+    <div class="sidebar-footer">
+      <span id="statusDot" class="dot offline" title="Ollama status"></span>
+      <span id="statusText">Checking Ollama…</span>
+    </div>
+  </aside>
+
+  <!-- ===================================================================
+       MAIN CHAT AREA  (right side: messages + typing box)
+  ==================================================================== -->
+  <main id="main">
+    <!-- Top bar: choose model, open system prompt, export -->
+    <header id="topbar">
+      <button id="toggleSidebar" class="icon-btn" title="Show/hide sidebar">☰</button>
+
+      <select id="modelSelect" title="Choose which AI model to use">
+        <option value="">Loading models…</option>
+      </select>
+
+      <div class="topbar-right">
+        <button id="speakToggleBtn" class="small-btn" title="Let the AI read its replies out loud">🔈 Speak: Off</button>
+        <button id="openSystemBtn" class="small-btn">System Prompt</button>
+        <button id="exportJsonBtn" class="small-btn">Export JSON</button>
+        <button id="exportMdBtn" class="small-btn">Export MD</button>
+        <button id="deleteChatBtn" class="small-btn danger">Delete Chat</button>
+      </div>
+    </header>
+
+    <!-- Where all the chat bubbles appear -->
+    <div id="messages" class="messages"></div>
+
+    <!-- Typing indicator (hidden until the AI is "thinking") -->
+    <div id="typingIndicator" class="typing hidden">
+      <span></span><span></span><span></span> AI is typing…
+    </div>
+
+    <!-- The box where you type your message -->
+    <footer id="inputArea">
+      <textarea id="userInput" rows="1" placeholder="Type your message… (Enter to send, Shift+Enter for new line)"></textarea>
+      <button id="micBtn" class="mic-btn" title="Click, then speak your question. It sends automatically when you stop.">🎤</button>
+      <button id="sendBtn" class="send-btn">Send</button>
+    </footer>
+  </main>
+
+  <!-- ===================================================================
+       SYSTEM PROMPT EDITOR  (a popup box)
+  ==================================================================== -->
+  <div id="systemModal" class="modal hidden">
+    <div class="modal-box">
+      <h3>System Prompt (AI Personality)</h3>
+      <p class="hint">This text tells the AI how to behave for THIS chat. You can change it anytime.</p>
+      <textarea id="systemPromptInput" rows="8" placeholder="e.g. You are a helpful history scholar…"></textarea>
+      <div class="modal-actions">
+        <button id="closeSystemBtn" class="small-btn">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================
+       PERSONA EDITOR  (a popup box)
+  ==================================================================== -->
+  <div id="personaModal" class="modal hidden">
+    <div class="modal-box">
+      <h3>Save / Edit Persona</h3>
+      <label>Persona name</label>
+      <input id="personaNameInput" type="text" placeholder="e.g. Conspiracy Researcher" />
+      <label>System prompt</label>
+      <textarea id="personaPromptInput" rows="8" placeholder="Write the personality here…"></textarea>
+      <div class="modal-actions">
+        <button id="savePersonaBtn" class="small-btn">Save Persona</button>
+        <button id="deletePersonaBtn" class="small-btn danger">Delete Persona</button>
+        <button id="closePersonaBtn" class="small-btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- The markdown library + HTML sanitizer, served locally (no internet needed). -->
+  <script src="/vendor/marked/marked.min.js"></script>
+  <script src="/vendor/dompurify/purify.min.js"></script>
+  <!-- Our app logic. -->
+  <script src="app.js"></script>
+</body>
+</html>
