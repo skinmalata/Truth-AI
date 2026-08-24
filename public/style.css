@@ -158,6 +158,11 @@ body {
   border-radius: 10px; cursor: pointer; font-size: 15px; font-weight: 600;
 }
 .send-btn:hover { background: var(--accent-hover); }
+/* Shown in place of Send while the AI is replying; cuts the answer short. */
+.stop-btn {
+  background: var(--panel); color: var(--danger); border: 1px solid var(--danger);
+}
+.stop-btn:hover { background: var(--danger); color: white; border-color: var(--danger); }
 
 /* ---- Voice buttons ------------------------------------------------------- */
 /* Round microphone button next to the Send button. Turns red + pulses

@@ -23,11 +23,13 @@ const statusText = el('statusText');
 const typingIndicator = el('typingIndicator');
 const micBtn = el('micBtn');
 const speakToggleBtn = el('speakToggleBtn');
+const stopBtn = el('stopBtn');
 
 // ---- App state -----------------------------------------------------------
 let currentConv = null;   // the conversation we are currently viewing
 let isStreaming = false;  // true while the AI is replying
 let allPersonas = [];     // cached list of personas (for the change handler)
+let activeStream = null;  // AbortController for the reply being generated
 
 // ===========================================================================
 //  STEP 1: Load models + check Ollama is alive
@@ -147,6 +149,8 @@ async function sendMessage() {
 
   isStreaming = true;
   typingIndicator.classList.remove('hidden');
+  stopBtn.classList.remove('hidden');   // offer a way to cut the reply short
+  activeStream = new AbortController();
   scrollToBottom();
 
   try {
@@ -158,7 +162,8 @@ async function sendMessage() {
         model: modelSelect.value,
         systemPrompt: el('systemPromptInput').value,
         messages: currentConv.messages
-      })
+      }),
+      signal: activeStream.signal   // lets Stop/Esc cancel mid-reply
     });
 
     // Read the streamed response body piece by piece.
@@ -217,10 +222,21 @@ async function sendMessage() {
     // narration runs start-to-finish without any hitches.
     if (speakReplies && fullReply.trim()) speakFullReply(fullReply);
   } catch (err) {
-    aiContentEl.innerHTML = '⚠️ Error: ' + err.message;
+    if (err && err.name === 'AbortError') {
+      // Stopped on purpose (Stop button / Esc): keep whatever arrived so far.
+      aiContentEl.innerHTML = renderMarkdown(fullReply);
+      if (fullReply.trim()) {
+        currentConv.messages.push({ role: 'assistant', content: fullReply });
+        await saveConversation(currentConv, loadConversations);
+      }
+    } else {
+      aiContentEl.innerHTML = '⚠️ Error: ' + err.message;
+    }
   } finally {
     isStreaming = false;
     typingIndicator.classList.add('hidden');
+    stopBtn.classList.add('hidden');
+    activeStream = null;
   }
 }
 
@@ -320,6 +336,19 @@ personaSelect.addEventListener('change', () => {
 //  STEP 7: Wire up all the buttons
 // ===========================================================================
 sendBtn.addEventListener('click', sendMessage);
+
+// ---- Stop the AI mid-reply (button or Esc key) -----------------------------
+// Aborting the fetch makes the browser drop the connection; the server then
+// cancels its own request to Ollama, so no GPU time is wasted.
+function stopGeneration() {
+  if (!isStreaming || !activeStream) return;
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  activeStream.abort();
+}
+stopBtn.addEventListener('click', stopGeneration);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') stopGeneration();
+});
 
 // Enter key sends, Shift+Enter makes a new line.
 userInput.addEventListener('keydown', (e) => {
@@ -520,6 +549,7 @@ if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
   let mediaStream = null, audioCtx = null, sourceNode = null, processorNode = null;
   let recordedChunks = [], recSampleRate = 16000;
   let listening = false;
+  let finishing = false;   // true once a submit has been triggered (no doubles)
 
   // Turns raw microphone samples into a proper 16-bit WAV file.
   function encodeWav(samples, sampleRate) {
@@ -553,13 +583,43 @@ if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     sourceNode = audioCtx.createMediaStreamSource(mediaStream);
     processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
     recordedChunks = [];
-    processorNode.onaudioprocess = (e) => recordedChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    finishing = false;
+
+    // PATIENT LISTENING: keep recording through short pauses so every
+    // instruction is captured. Only when you've said something and then
+    // stayed quiet for a few seconds does it finish by itself and submit.
+    let heardSpeech = false;       // captured actual sound yet?
+    let silenceMs = 0;             // how long the room has been quiet
+    const SILENCE_LIMIT_MS = 3000; // patience between/after instructions
+    const QUIET_LEVEL = 0.01;      // RMS below this counts as silence
+
+    processorNode.onaudioprocess = (e) => {
+      const ch = e.inputBuffer.getChannelData(0);
+      recordedChunks.push(new Float32Array(ch));
+
+      // Measure how loud this chunk is.
+      let sum = 0;
+      for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
+      const rms = Math.sqrt(sum / ch.length);
+
+      if (rms > QUIET_LEVEL) {
+        heardSpeech = true;
+        silenceMs = 0;             // you're talking - reset the patience timer
+      } else if (heardSpeech) {
+        silenceMs += (ch.length / recSampleRate) * 1000; // chunk length in ms
+        if (silenceMs >= SILENCE_LIMIT_MS && listening && !finishing) {
+          finishing = true;        // quiet long enough -> you must be done
+          stopListeningAndTranscribe();
+        }
+      }
+    };
+
     sourceNode.connect(processorNode);
     processorNode.connect(audioCtx.destination); // keeps older Chrome recording
     listening = true;
     micBtn.classList.add('listening');
     userInput.value = '';
-    userInput.placeholder = 'Listening… click 🎤 again when done.';
+    userInput.placeholder = 'Listening… take your time; it sends itself shortly after you finish (or click 🎤 to send now).';
   }
 
   async function stopListeningAndTranscribe() {
@@ -606,7 +666,7 @@ if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
   micBtn.addEventListener('click', () => {
     if (isStreaming) return;                 // wait for the current reply
 
-    if (listening) { stopListeningAndTranscribe(); return; }
+    if (listening) { finishing = true; stopListeningAndTranscribe(); return; }
 
     // If the AI's voice is still playing, stop it and WAIT until the speaker
     // is truly silent before listening - otherwise the mic transcribes the
