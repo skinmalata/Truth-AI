@@ -76,6 +76,8 @@ local-ai-chatbot/
 ├─ start.bat            # one-click launcher (Windows)
 ├─ server.js            # the brain: talks to Ollama, saves chats
 ├─ package.json         # lists the small tools we use
+├─ prompts/             # ready-made persona prompts (loaded when needed)
+│  └─ qwen3-deep-thinker.txt
 ├─ public/              # the webpage you see
 │  ├─ index.html        # page layout
 │  ├─ style.css         # dark-mode colors

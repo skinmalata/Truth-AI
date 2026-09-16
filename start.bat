@@ -45,9 +45,9 @@ REM (Skips downloading if you already have any model installed.)
 echo.
 ollama list | find ":" >nul 2>nul
 if errorlevel 1 (
-  echo  No AI model found yet. Downloading the small model "smollm2"...
-  echo  ^(About 700 MB. It only happens once.^)
-  ollama pull smollm2:360m
+  echo  No AI model found yet. Downloading the default model "dolphin-mistral"...
+  echo  ^(It only happens once.^)
+  ollama pull dolphin-mistral
   if errorlevel 1 (
     echo.
     echo  Could not download the model. Please make sure the Ollama app

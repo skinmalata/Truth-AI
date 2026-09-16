@@ -1,4 +1,4 @@
-FROM C:\Users\Toks\Documents\Apps\softwares\malata\local-ai-chatbot\dolphin-phi.gguf
+FROM ./dolphin-phi.gguf
 TEMPLATE """<|im_start|>system
 {{ .System }}<|im_end|>
 <|im_start|>user

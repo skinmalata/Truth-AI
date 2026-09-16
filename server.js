@@ -19,6 +19,7 @@ const express = require('express');   // makes it easy to build a web server
 const path = require('path');         // helps build file/folder paths safely
 const fs = require('fs');             // lets us read/write files on disk
 const os = require('os');             // for temp files
+const crypto = require('crypto');     // for making unique ids
 const { spawn } = require('child_process'); // to run Windows' speech engine
 const { marked } = require('marked'); // turns markdown text into HTML
 
@@ -31,9 +32,29 @@ const DATA_DIR = path.join(__dirname, 'data');        // folder that holds our d
 const CONV_FILE = path.join(DATA_DIR, 'conversations.json'); // all your chats
 const PERSONA_FILE = path.join(DATA_DIR, 'personas.json');    // your saved personas
 
+// Hard caps so a long-lived app can't grow its JSON files without bound.
+const MAX_CONVERSATIONS = 100;       // conversations kept in the sidebar
+const MAX_MESSAGES_PER_CONV = 400;   // newest messages kept per conversation
+
 // Tell Express to understand JSON data sent from the webpage.
 // We raise the limit so long chat histories don't fail with an opaque error.
 app.use(express.json({ limit: '5mb' }));
+
+// CSRF-style guard: the server is bound to localhost, but a malicious webpage
+// open in the same browser could still try to POST to it. For any request that
+// changes state (POST/PUT/DELETE), reject requests whose Origin/Referer is not
+// this app itself. Requests with no Origin (curl, tests, our own fetch with
+// no cross-origin headers) are allowed.
+app.use((req, res, next) => {
+  if (req.method === 'GET') return next();
+  const origin = req.headers.origin || req.headers.referer;
+  if (!origin) return next();
+  try {
+    const host = new URL(origin).hostname;
+    if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]') return next();
+  } catch (e) { /* malformed origin: reject below */ }
+  res.status(403).json({ error: 'Request refused: origin not allowed.' });
+});
 
 // Serve the "marked" (markdown) and "DOMPurify" (HTML sanitizer) libraries
 // straight from node_modules, so the webpage can use them WITHOUT the internet.
@@ -50,9 +71,22 @@ function ensureStorage() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(CONV_FILE)) fs.writeFileSync(CONV_FILE, JSON.stringify({ conversations: [] }, null, 2));
   if (!fs.existsSync(PERSONA_FILE)) {
-    // If no personas file exists yet, create it with two helpful defaults.
+    // If no personas file exists yet, create useful defaults. The frontend
+    // expects a persona named "Qwen3 Deep Thinker", so that one is first.
+    // If a matching markdown file lives in prompts/, use its text as the prompt.
+    let deepThinkerPrompt =
+      'You are a clear, direct, honest assistant. Answer substantively and concisely';
+    try {
+      const promptFile = path.join(__dirname, 'prompts', 'qwen3-deep-thinker.txt');
+      if (fs.existsSync(promptFile)) deepThinkerPrompt = fs.readFileSync(promptFile, 'utf8').trim();
+    } catch (e) { /* fall back to the inline prompt above */ }
+
     const defaults = {
       personas: [
+        {
+          name: 'Qwen3 Deep Thinker',
+          prompt: deepThinkerPrompt
+        },
         {
           name: 'Uncensored History & Religion Scholar',
           prompt:
@@ -83,9 +117,20 @@ function readConversations() {
   }
 }
 
-// Save all conversations back to disk.
+// Save all conversations back to disk. Writes atomically (temp file + rename)
+// so a crash or concurrent request can't leave a half-written/corrupt JSON file.
 function writeConversations(data) {
-  fs.writeFileSync(CONV_FILE, JSON.stringify(data, null, 2));
+  // Enforce storage bounds BEFORE writing: keep the newest conversations and
+  // trim each conversation to its newest messages.
+  data.conversations = (data.conversations || []).slice(0, MAX_CONVERSATIONS);
+  for (const conv of data.conversations) {
+    if (Array.isArray(conv.messages) && conv.messages.length > MAX_MESSAGES_PER_CONV) {
+      conv.messages = conv.messages.slice(-MAX_MESSAGES_PER_CONV);
+    }
+  }
+  const tmp = CONV_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, CONV_FILE);
 }
 
 // Read all personas from disk.
@@ -97,14 +142,16 @@ function readPersonas() {
   }
 }
 
-// Save all personas back to disk.
+// Save all personas back to disk. Atomic write for the same reason as above.
 function writePersonas(data) {
-  fs.writeFileSync(PERSONA_FILE, JSON.stringify(data, null, 2));
+  const tmp = PERSONA_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, PERSONA_FILE);
 }
 
 // A tiny helper to make a unique id (used for conversation ids).
 function makeId() {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  return crypto.randomUUID();
 }
 
 // ============================================================================
@@ -168,7 +215,10 @@ app.post('/api/chat', async (req, res) => {
     'the user to go deeper, phrased in this exact pattern: ' +
     '"Do you want me to tell you why <aspect> happened?" ' +
     'Fill <aspect> with something specific and intriguing from the topic you just discussed ' +
-    '(a hidden cause, motive, or angle). Never use any other closing phrasing.';
+    '(a hidden cause, motive, or angle). Never use any other closing phrasing.' +
+    '\n\nSTYLE: Never use abbreviations such as "e.g.", "i.e.", or "etc." - ' +
+    'always write them out in full ("for example", "that is", "and so on"). ' +
+    'Never put periods inside acronyms: write "US", "UK", "CIA", "FBI" - never "U.S." or "F.B.I.".';
 
   const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
   const ollamaMessages = [];
@@ -309,17 +359,26 @@ app.post('/api/transcribe', express.raw({ type: () => true, limit: '25mb' }), (r
 
   const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script]);
   let out = '', errOut = '';
+  let responded = false; // ensure we only respond once
+  const respondOnce = (status, payload) => {
+    if (responded) return;
+    responded = true;
+    clearTimeout(guard);
+    fs.unlink(tmpPath, () => {});
+    res.status(status).json(payload);
+  };
   ps.stdout.on('data', d => { out += d; });
   ps.stderr.on('data', d => { errOut += d; });
   const guard = setTimeout(() => { try { ps.kill(); } catch (e) {} }, 90000);
+  ps.on('error', (err) => { // e.g. powershell.exe not found
+    respondOnce(500, { error: 'Could not start the speech engine: ' + (err.message || err) });
+  });
   ps.on('close', () => {
-    clearTimeout(guard);
-    fs.unlink(tmpPath, () => {});
     const text = out.trim();
     if (!text && errOut.trim()) {
-      return res.status(500).json({ error: 'Transcription failed: ' + errOut.trim().slice(-300) });
+      return respondOnce(500, { error: 'Transcription failed: ' + errOut.trim().slice(-300) });
     }
-    res.json({ text });
+    respondOnce(200, { text });
   });
 });
 

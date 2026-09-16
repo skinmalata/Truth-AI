@@ -24,6 +24,7 @@ const typingIndicator = el('typingIndicator');
 const micBtn = el('micBtn');
 const speakToggleBtn = el('speakToggleBtn');
 const stopBtn = el('stopBtn');
+const typingLabel = el('typingLabel');
 
 // ---- App state -----------------------------------------------------------
 let currentConv = null;   // the conversation we are currently viewing
@@ -68,34 +69,64 @@ async function loadModels() {
 //  STEP 2: Conversations (sidebar)
 // ===========================================================================
 async function loadConversations() {
-  const res = await fetch('/api/conversations');
-  const data = await res.json();
-  renderConversationList(data.conversations);
+  try {
+    const res = await fetch('/api/conversations');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    renderConversationList(data.conversations || []);
+  } catch (err) {
+    console.warn('Could not load conversations:', err);
+  }
 }
 
 function renderConversationList(convs) {
   conversationList.innerHTML = '';
-  convs.forEach(conv => {
+  (convs || []).forEach(conv => {
     const item = document.createElement('div');
     item.className = 'conv-item' + (currentConv && currentConv.id === conv.id ? ' active' : '');
-    item.innerHTML = `<span class="conv-title">${escapeHtml(conv.title)}</span>`;
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'conv-title';
+    titleSpan.textContent = conv.title;
+    item.appendChild(titleSpan);
 
     // Click the row -> open that conversation.
     item.addEventListener('click', () => openConversation(conv.id));
 
-    // A tiny "rename" button.
+    // A tiny "rename" button that swaps the title for an inline input.
     const rename = document.createElement('button');
     rename.className = 'conv-rename';
     rename.textContent = '✎';
     rename.title = 'Rename';
     rename.addEventListener('click', (e) => {
       e.stopPropagation();
-      const newTitle = prompt('Rename chat to:', conv.title);
-      if (newTitle) {
-        conv.title = newTitle;
-        // Re-fetch the full list so the sidebar stays correct (no data loss).
-        saveConversation(conv, loadConversations);
-      }
+      const titleSpan = item.querySelector('.conv-title');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'conv-rename-input';
+      input.value = conv.title;
+      input.setAttribute('aria-label', 'Rename chat');
+      titleSpan.replaceWith(input);
+      input.focus();
+      input.select();
+
+      let done = false;
+      const commit = (save) => {
+        if (done) return;
+        done = true;
+        const newTitle = input.value.trim();
+        if (save && newTitle && newTitle !== conv.title) {
+          conv.title = newTitle;
+          // Re-fetch the full list so the sidebar stays correct (no data loss).
+          saveConversation(conv, loadConversations);
+        } else {
+          loadConversations(); // restore the old title without saving
+        }
+      };
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') commit(true);
+        else if (ev.key === 'Escape') commit(false);
+      });
+      input.addEventListener('blur', () => commit(true));
     });
     item.appendChild(rename);
     conversationList.appendChild(item);
@@ -103,16 +134,21 @@ function renderConversationList(convs) {
 }
 
 async function openConversation(id) {
-  const res = await fetch('/api/conversations');
-  const data = await res.json();
-  currentConv = data.conversations.find(c => c.id === id);
-  if (!currentConv) return;
+  try {
+    const res = await fetch('/api/conversations');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    currentConv = (data.conversations || []).find(c => c.id === id);
+    if (!currentConv) return;
 
-  // Put its settings into the UI.
-  modelSelect.value = currentConv.model || modelSelect.value;
-  el('systemPromptInput').value = currentConv.systemPrompt || '';
-  renderMessages();
-  loadConversations(); // refresh highlight
+    // Put its settings into the UI.
+    modelSelect.value = currentConv.model || modelSelect.value;
+    el('systemPromptInput').value = currentConv.systemPrompt || '';
+    renderMessages();
+    loadConversations(); // refresh highlight
+  } catch (err) {
+    console.warn('Could not open conversation:', err);
+  }
 }
 
 function renderMessages() {
@@ -147,8 +183,30 @@ async function sendMessage() {
   let fullReply = '';
   let lastRender = 0;    // for throttling screen redraws (CPU is precious here)
 
+  // ---- Streaming speech ----------------------------------------------------
+  // Instead of waiting for the whole reply, we start reading aloud as soon as
+  // TTS_START_SENTENCES complete sentences have arrived, then keep queueing
+  // every further sentence live while the rest streams in.
+  let ttsQueuedCount = 0;  // completed sentences already handed to the speaker
+  let ttsStarted = false;  // has playback begun yet?
+
+  const feedStreamingSpeech = () => {
+    if (!speakReplies || !window.speechSynthesis) return;
+    const plain = stripMarkdownForSpeech(normalizeAbbreviations(stripThinkBlocks(fullReply)));
+    const { sentences } = splitCompletedSentences(plain);
+    const fresh = sentences.slice(ttsQueuedCount);
+    if (!fresh.length) return;
+    if (!ttsStarted) {
+      if (sentences.length < TTS_START_SENTENCES) return; // keep buffering
+      ttsStarted = true;
+    }
+    fresh.forEach(speakSentence);
+    ttsQueuedCount = sentences.length;
+  };
+
   isStreaming = true;
   typingIndicator.classList.remove('hidden');
+  updateTypingIndicator('');            // start as "typing" until we know better
   stopBtn.classList.remove('hidden');   // offer a way to cut the reply short
   activeStream = new AbortController();
   scrollToBottom();
@@ -190,17 +248,19 @@ async function sendMessage() {
           const evt = JSON.parse(payload);
           if (evt.error) {
             fullReply += '\n\n⚠️ ' + evt.error;
-            aiContentEl.innerHTML = renderMarkdown(fullReply);
+            aiContentEl.innerHTML = renderMarkdown(normalizeAbbreviations(fullReply));
           } else if (evt.content) {
             fullReply += evt.content;
+            updateTypingIndicator(fullReply);
             // CPU SAVER: re-rendering markdown + scrolling for EVERY single
             // token starves the same CPU that has to write the words.
             // Refresh the screen at most ~5 times per second instead.
             const now = Date.now();
             if (now - lastRender > 200) {
               lastRender = now;
-              aiContentEl.innerHTML = renderMarkdown(fullReply);
+              aiContentEl.innerHTML = renderMarkdown(normalizeAbbreviations(fullReply));
               scrollToBottom();
+              feedStreamingSpeech();   // speak sentences as they complete
             }
           }
         } catch (e) { /* ignore bad lines */ }
@@ -209,24 +269,32 @@ async function sendMessage() {
 
     // Make sure the complete reply is on screen (throttle may have skipped
     // the last few tokens), then save it into the conversation.
-    aiContentEl.innerHTML = renderMarkdown(fullReply);
+    const cleanReply = normalizeAbbreviations(fullReply);
+    aiContentEl.innerHTML = renderMarkdown(cleanReply);
     scrollToBottom();
-    currentConv.messages.push({ role: 'assistant', content: fullReply });
+    if (cleanReply.trim()) addBubbleActions(aiBubble, cleanReply);
+    currentConv.messages.push({ role: 'assistant', content: cleanReply });
     // Auto-title the chat from the first user message.
     if (currentConv.messages.filter(m => m.role === 'user').length === 1) {
       currentConv.title = text.slice(0, 30);
     }
     await saveConversation(currentConv, loadConversations);
 
-    // Speak the finished reply - only AFTER typing is fully done, so the
-    // narration runs start-to-finish without any hitches.
-    if (speakReplies && fullReply.trim()) speakFullReply(fullReply);
+    // Streaming speech already covered the completed sentences - only the
+    // final unfinished fragment (after the last period) is left to read.
+    if (speakReplies && cleanReply.trim()) {
+      const plain = stripMarkdownForSpeech(stripThinkBlocks(cleanReply));
+      const { tail } = splitCompletedSentences(plain);
+      if (tail.trim()) speakSentence(tail);
+    }
   } catch (err) {
     if (err && err.name === 'AbortError') {
       // Stopped on purpose (Stop button / Esc): keep whatever arrived so far.
-      aiContentEl.innerHTML = renderMarkdown(fullReply);
-      if (fullReply.trim()) {
-        currentConv.messages.push({ role: 'assistant', content: fullReply });
+      const partialReply = normalizeAbbreviations(fullReply);
+      aiContentEl.innerHTML = renderMarkdown(partialReply);
+      if (partialReply.trim()) {
+        currentConv.messages.push({ role: 'assistant', content: partialReply });
+        addBubbleActions(aiBubble, partialReply);   // partial answer still usable
         await saveConversation(currentConv, loadConversations);
       }
     } else {
@@ -235,6 +303,7 @@ async function sendMessage() {
   } finally {
     isStreaming = false;
     typingIndicator.classList.add('hidden');
+    typingLabel.textContent = 'AI is typing…';
     stopBtn.classList.add('hidden');
     activeStream = null;
   }
@@ -251,26 +320,90 @@ function addMessageBubble(role, content, isNew) {
   const label = role === 'user' ? 'You' : 'Assistant';
   div.innerHTML = `<div class="role">${label}</div><div class="content"></div>`;
   div.querySelector('.content').innerHTML = renderMarkdown(content);
+  // Finished answers get Copy / Replay controls (streaming bubbles get them
+  // added later, once the reply is complete).
+  if (role === 'assistant' && String(content || '').trim()) {
+    addBubbleActions(div, content);
+  }
   messagesEl.appendChild(div);
   if (isNew) scrollToBottom();
   return div;
+}
+
+// Attach ⧉ Copy and 🔊 Replay buttons under an assistant answer.
+// rawContent is the saved message text (may contain <think> blocks - those
+// are stripped so you copy/hear only the actual answer).
+function addBubbleActions(bubble, rawContent) {
+  const clean = stripThinkBlocks(rawContent);
+
+  const bar = document.createElement('div');
+  bar.className = 'msg-actions';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.className = 'action-btn';
+  copyBtn.type = 'button';
+  copyBtn.textContent = '⧉ Copy';
+  copyBtn.title = 'Copy this answer';
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(clean.trim());
+      copyBtn.textContent = '✓ Copied';
+    } catch (e) {
+      copyBtn.textContent = '⚠ Failed';
+    }
+    setTimeout(() => { copyBtn.textContent = '⧉ Copy'; }, 1200);
+  });
+
+  const replayBtn = document.createElement('button');
+  replayBtn.className = 'action-btn';
+  replayBtn.type = 'button';
+  replayBtn.textContent = '🔊 Replay';
+  replayBtn.title = 'Read this answer aloud again';
+  replayBtn.addEventListener('click', () => {
+    if (!window.speechSynthesis || !clean.trim()) return;
+    window.speechSynthesis.cancel();     // stop anything already playing
+    ttsPending = 0;
+    speakFullReply(clean);
+  });
+  if (!window.speechSynthesis) replayBtn.classList.add('hidden');
+
+  bar.appendChild(copyBtn);
+  bar.appendChild(replayBtn);
+  bubble.appendChild(bar);
 }
 
 // Turn markdown (**, lists, code) into safe HTML using the local "marked" lib,
 // then run it through DOMPurify to strip anything dangerous (scripts, event
 // handlers). Even "our own" AI output can contain pasted/injected markup, so
 // sanitizing is required to avoid XSS.
+// Reasoning models' <think>…</think> blocks are removed so only the real
+// answer shows in the bubble.
+function stripThinkBlocks(text) {
+  return String(text)
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/i, '');   // unclosed block = still reasoning now
+}
+
+// House style: dotted acronyms are written without periods - "U.S." becomes
+// "US", "F.B.I." becomes "FBI", and so on. Applied to everything shown,
+// spoken, copied, or saved.
+function normalizeAbbreviations(text) {
+  return String(text).replace(/\b(?:[A-Z]\.){2,}/g, (dotted) => dotted.replace(/\./g, ''));
+}
+
 function renderMarkdown(text) {
   if (!text) return '';
-  const rawHtml = marked.parse(text);
+  const rawHtml = marked.parse(stripThinkBlocks(text));
   return DOMPurify.sanitize(rawHtml);
 }
 
-// Stop text from "escaping" the page when we show plain titles.
-function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, s => (
-    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]
-  ));
+// While a reasoning model works, its output starts with <think>…</think>.
+// Inside that block show "AI is reasoning…", otherwise "AI is typing…".
+function updateTypingIndicator(reply) {
+  const open = reply.lastIndexOf('<think>');
+  const close = reply.lastIndexOf('</think>');
+  typingLabel.textContent =
+    (open !== -1 && open > close) ? 'AI is reasoning…' : 'AI is typing…';
 }
 
 function scrollToBottom() {
@@ -281,15 +414,20 @@ function scrollToBottom() {
 //  STEP 5: Save a conversation to the server
 // ===========================================================================
 async function saveConversation(conv, after) {
-  await fetch('/api/conversations/' + conv.id, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(conv)
-  });
+  try {
+    const res = await fetch('/api/conversations/' + conv.id, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(conv)
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+  } catch (err) {
+    console.warn('Could not save conversation:', err);
+  }
   if (after) after();
 }
 
-const DEFAULT_PERSONA = 'Conspiracy Theorist';
+const DEFAULT_PERSONA = 'Qwen3 Deep Thinker';
 
 async function newConversation() {
   // Start every new chat with the default persona's system prompt.
@@ -313,15 +451,21 @@ async function newConversation() {
 //  STEP 6: Personas (saved AI personalities)
 // ===========================================================================
 async function loadPersonas() {
-  const res = await fetch('/api/personas');
-  const data = await res.json();
-  allPersonas = data.personas; // remember for the change handler below
-  personaSelect.innerHTML = '';
-  allPersonas.forEach(p => {
-    const opt = document.createElement('option');
-    opt.value = p.name; opt.textContent = p.name;
-    personaSelect.appendChild(opt);
-  });
+  try {
+    const res = await fetch('/api/personas');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    allPersonas = data.personas || []; // remember for the change handler below
+    personaSelect.innerHTML = '';
+    allPersonas.forEach(p => {
+      const opt = document.createElement('option');
+      opt.value = p.name; opt.textContent = p.name;
+      personaSelect.appendChild(opt);
+    });
+  } catch (err) {
+    allPersonas = [];
+    console.warn('Could not load personas:', err);
+  }
 }
 
 // When a persona is chosen, fill the system prompt box with its text.
@@ -360,6 +504,95 @@ userInput.addEventListener('input', autoGrowInput);
 el('newChatBtn').addEventListener('click', newConversation);
 
 el('toggleSidebar').addEventListener('click', () => el('sidebar').classList.toggle('hidden'));
+
+// ---- Fullscreen mode -------------------------------------------------------
+// Tries the native Fullscreen API first (with old-browser prefixes), and if
+// the browser refuses or lacks support, falls back to a CSS "pseudo
+// fullscreen" that stretches the app over the whole viewport.
+const fullscreenBtn = el('fullscreenBtn');
+
+function isReallyFullscreen() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement ||
+                 document.mozFullScreenElement  || document.msFullscreenElement);
+}
+function isFauxFullscreen() {
+  return document.documentElement.classList.contains('faux-fullscreen');
+}
+function updateFullscreenLabel() {
+  const on = isReallyFullscreen() || isFauxFullscreen();
+  fullscreenBtn.textContent = on ? '⤢ Exit Fullscreen' : '⛶ Fullscreen';
+}
+// Fallback mode: pure CSS, always allowed.
+function setFauxFullscreen(on) {
+  document.documentElement.classList.toggle('faux-fullscreen', on);
+  updateFullscreenLabel();
+}
+
+// ---- Sidebar handling -------------------------------------------------------
+// Fullscreen is for reading/chatting, so the sidebar slides away. Whatever
+// state it had before is restored on exit.
+let sidebarWasVisible = null;
+function fullscreenSidebar(on) {
+  const sidebar = el('sidebar');
+  if (on) {
+    if (sidebarWasVisible === null) {
+      sidebarWasVisible = !sidebar.classList.contains('hidden');
+    }
+    sidebar.classList.add('hidden');
+  } else if (sidebarWasVisible !== null) {
+    sidebar.classList.toggle('hidden', !sidebarWasVisible);
+    sidebarWasVisible = null;
+  }
+}
+
+fullscreenBtn.addEventListener('click', () => {
+  const rootEl = document.documentElement;
+  if (isReallyFullscreen() || isFauxFullscreen()) {
+    const exitFn = document.exitFullscreen || document.webkitExitFullscreen ||
+                   document.mozCancelFullScreen || document.msExitFullscreen;
+    setFauxFullscreen(false); // harmless if not in faux mode
+    fullscreenSidebar(false);
+    if (isReallyFullscreen() && exitFn) {
+      try {
+        const p = exitFn.call(document);
+        if (p && p.catch) p.catch(err => console.warn('Exit fullscreen failed:', err));
+      } catch (e) { /* ignore */ }
+    }
+    return;
+  }
+  // Enter: prefer the real API...
+  fullscreenSidebar(true);
+  const enterFn = rootEl.requestFullscreen || rootEl.webkitRequestFullscreen ||
+                  rootEl.mozRequestFullScreen || rootEl.msRequestFullscreen;
+  if (enterFn) {
+    try {
+      const p = enterFn.call(rootEl);
+      if (p && p.catch) p.catch(err => {
+        console.warn('Native fullscreen refused - using CSS fallback.', err);
+        setFauxFullscreen(true);
+      });
+      return; // success or promise rejection handled above
+    } catch (e) { /* fall through to faux */ }
+  }
+  setFauxFullscreen(true);
+});
+
+// Keep label in sync AND restore the sidebar when the user leaves real
+// fullscreen with Esc or F11 (that path never passes through our button).
+['fullscreenchange', 'webkitfullscreenchange', 'msfullscreenchange'].forEach(ev =>
+  document.addEventListener(ev, () => {
+    updateFullscreenLabel();
+    if (!isReallyFullscreen()) fullscreenSidebar(false);
+  }));
+
+// In faux mode Esc must close it manually (the browser only does this for
+// REAL fullscreen).
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isFauxFullscreen() && !isReallyFullscreen()) {
+    setFauxFullscreen(false);
+    fullscreenSidebar(false);
+  }
+});
 
 el('openSystemBtn').addEventListener('click', () => el('systemModal').classList.remove('hidden'));
 el('closeSystemBtn').addEventListener('click', () => el('systemModal').classList.add('hidden'));
@@ -484,6 +717,19 @@ function ttsBusy() {
 
 const clampNum = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
+// Start reading a reply aloud once this many sentences have streamed in.
+const TTS_START_SENTENCES = 4;
+
+// Splits text into COMPLETE sentences only. Anything after the last sentence
+// mark is returned separately as "tail" (it may still be growing mid-stream).
+function splitCompletedSentences(text) {
+  const s = String(text || '');
+  const matches = s.match(/[^.!?]+[.!?]+["')\]]*\s*/g) || [];
+  let covered = 0;
+  matches.forEach(m => { covered += m.length; });
+  return { sentences: matches.map(x => x.trim()), tail: s.slice(covered) };
+}
+
 // Reads a whole FINISHED reply: splits it into sentences and queues them
 // back-to-back, so playback is continuous from the first word to the last.
 function speakFullReply(text) {
@@ -528,6 +774,7 @@ function speakSentence(rawPiece) {
 // aloud. This turns the reply into clean plain words for the speaker.
 function stripMarkdownForSpeech(md) {
   return String(md)
+    .replace(/<think>[\s\S]*?(<\/think>|$)/gi, ' ') // never read thinking aloud
     .replace(/```[\s\S]*?```/g, ' (code block) ')   // drop whole code blocks
     .replace(/`([^`]+)`/g, '$1')                    // unwrap inline code
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')          // images -> nothing
@@ -542,131 +789,89 @@ function stripMarkdownForSpeech(md) {
     .trim();
 }
 
-// ---- Speech-to-text: 100% OFFLINE voice input ------------------------------
-// The browser records your voice into a small WAV file, and OUR OWN server
-// transcribes it using Windows' built-in speech engine. No internet needed.
-if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-  let mediaStream = null, audioCtx = null, sourceNode = null, processorNode = null;
-  let recordedChunks = [], recSampleRate = 16000;
+// ---- Speech-to-text: talk to the AI with your mic 🎤 ------------------------
+// Uses your browser's speech recognition (Chrome/Edge), which is FAR more
+// accurate than Windows' offline engine. Words appear live in the typing box;
+// a few seconds of silence finishes it automatically, and you can always
+// edit the text before pressing Enter / Send.
+if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null;
   let listening = false;
-  let finishing = false;   // true once a submit has been triggered (no doubles)
+  let finishing = false;   // guards against double stop
+  let finalText = '';      // words the recognizer has confirmed so far
+  let stopTimer = null;
+  const SILENCE_LIMIT_MS = 2500;   // quiet time after which we finish for you
 
-  // Turns raw microphone samples into a proper 16-bit WAV file.
-  function encodeWav(samples, sampleRate) {
-    const buffer = new ArrayBuffer(44 + samples.length * 2);
-    const view = new DataView(buffer);
-    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-    writeStr(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); writeStr(8, 'WAVE');
-    writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-    writeStr(36, 'data'); view.setUint32(40, samples.length * 2, true);
-    let off = 44;
-    for (let i = 0; i < samples.length; i++, off += 2) {
-      const s = Math.max(-1, Math.min(1, samples[i]));
-      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-    }
-    return new Blob([view], { type: 'audio/wav' });
+  function clearStopTimer() {
+    if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
   }
 
-  async function startListening() {
-    try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
-      });
-    } catch (e) {
-      alert('Microphone blocked. Allow microphone access for this page (icon near the address bar), then click the mic again.');
-      return;
-    }
-    audioCtx = new AudioContext({ sampleRate: 16000 });
-    recSampleRate = audioCtx.sampleRate;
-    sourceNode = audioCtx.createMediaStreamSource(mediaStream);
-    processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
-    recordedChunks = [];
+  // Every recognized word resets this timer; only REAL silence lets it fire.
+  function armSilenceTimer() {
+    clearStopTimer();
+    stopTimer = setTimeout(() => {
+      if (listening && !finishing) { finishing = true; finishListening(); }
+    }, SILENCE_LIMIT_MS);
+  }
+
+  function startListening() {
+    recognition = new Recognition();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;   // show words as they are recognized
+    recognition.continuous = true;       // keep going across sentences/pauses
+    finalText = '';
     finishing = false;
 
-    // PATIENT LISTENING: keep recording through short pauses so every
-    // instruction is captured. Only when you've said something and then
-    // stayed quiet for a few seconds does it finish by itself and submit.
-    let heardSpeech = false;       // captured actual sound yet?
-    let silenceMs = 0;             // how long the room has been quiet
-    const SILENCE_LIMIT_MS = 3000; // patience between/after instructions
-    const QUIET_LEVEL = 0.01;      // RMS below this counts as silence
-
-    processorNode.onaudioprocess = (e) => {
-      const ch = e.inputBuffer.getChannelData(0);
-      recordedChunks.push(new Float32Array(ch));
-
-      // Measure how loud this chunk is.
-      let sum = 0;
-      for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
-      const rms = Math.sqrt(sum / ch.length);
-
-      if (rms > QUIET_LEVEL) {
-        heardSpeech = true;
-        silenceMs = 0;             // you're talking - reset the patience timer
-      } else if (heardSpeech) {
-        silenceMs += (ch.length / recSampleRate) * 1000; // chunk length in ms
-        if (silenceMs >= SILENCE_LIMIT_MS && listening && !finishing) {
-          finishing = true;        // quiet long enough -> you must be done
-          stopListeningAndTranscribe();
-        }
+    recognition.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const t = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalText += t + ' ';
+        else interim += t;
       }
+      userInput.value = (finalText + interim).trim();
+      autoGrowInput();
+      armSilenceTimer();               // heard something -> restart patience
     };
 
-    sourceNode.connect(processorNode);
-    processorNode.connect(audioCtx.destination); // keeps older Chrome recording
+    // Chrome ends sessions on its own now and then; restart while listening.
+    recognition.onend = () => {
+      if (listening && !finishing) { try { recognition.start(); } catch (e) {} }
+    };
+
+    recognition.onerror = (e) => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        alert('Microphone blocked. Allow microphone access for this page (icon near the address bar), then click the mic again.');
+        clearStopTimer();
+        listening = false;
+        micBtn.classList.remove('listening');
+      }
+      // 'no-speech' and friends are harmless - the silence timer decides.
+    };
+
     listening = true;
     micBtn.classList.add('listening');
     userInput.value = '';
-    userInput.placeholder = 'Listening… take your time; it sends itself shortly after you finish (or click 🎤 to send now).';
+    userInput.placeholder = 'Listening… pauses are fine; it finishes on its own, then you can edit.';
+    try { recognition.start(); } catch (e) {}
   }
 
-  async function stopListeningAndTranscribe() {
+  // Stop capturing. The transcript stays in the typing box for REVIEW -
+  // nothing is sent until you confirm with Enter or the Send button.
+  function finishListening() {
+    clearStopTimer();
     listening = false;
     micBtn.classList.remove('listening');
-    const chunks = recordedChunks, rate = recSampleRate;
-    try { processorNode.disconnect(); } catch (e) {}
-    try { sourceNode.disconnect(); } catch (e) {}
-    try { await audioCtx.close(); } catch (e) {}
-    try { mediaStream.getTracks().forEach(t => t.stop()); } catch (e) {}
-
-    userInput.placeholder = 'Transcribing offline…';
-    const total = chunks.reduce((n, c) => n + c.length, 0);
-    const merged = new Float32Array(total);
-    chunks.reduce((off, c) => { merged.set(c, off); return off + c.length; }, 0);
-
-    if (total < rate * 0.4) {          // less than half a second of audio
-      statusText.textContent = 'Mic heard nothing — try again';
-      userInput.placeholder = 'Type your message… (Enter to send, Shift+Enter for new line)';
-      return;
-    }
-
-    try {
-      const res = await fetch('/api/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'audio/wav' },
-        body: encodeWav(merged, rate)
-      });
-      const data = await res.json();
-      if (data.text && data.text.trim()) {
-        userInput.value = data.text.trim();
-        sendMessage();                 // hands-free, like before
-      } else if (data.error) {
-        statusText.textContent = data.error;
-      } else {
-        statusText.textContent = 'Mic heard nothing — try again';
-      }
-    } catch (e) {
-      statusText.textContent = 'Transcription error: ' + e.message;
-    }
+    try { recognition.stop(); } catch (e) {}  // flushes any last pending words
     userInput.placeholder = 'Type your message… (Enter to send, Shift+Enter for new line)';
+    userInput.focus();
   }
 
   micBtn.addEventListener('click', () => {
     if (isStreaming) return;                 // wait for the current reply
 
-    if (listening) { finishing = true; stopListeningAndTranscribe(); return; }
+    if (listening) { finishing = true; finishListening(); return; }
 
     // If the AI's voice is still playing, stop it and WAIT until the speaker
     // is truly silent before listening - otherwise the mic transcribes the
@@ -687,7 +892,7 @@ if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     startListening();
   });
 } else {
-  // Browser without microphone capture support: hide the mic.
+  // Browser without speech recognition support: hide the mic.
   micBtn.classList.add('hidden');
 }
 
